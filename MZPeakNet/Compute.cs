@@ -1804,6 +1804,45 @@ public static class Compute
         return strings;
     }
 
+    public static List<byte[]?> GetBytes(BinaryArray array)
+    {
+        List<byte[]?> strings = [];
+        for (var i = 0; i < array.Length; i++)
+        {
+            if (array.IsValid(i))
+                strings.Add(array.GetBytes(i).ToArray());
+            else
+                strings.Add(null);
+        }
+        return strings;
+    }
+
+    public static List<byte[]?> GetBytes(LargeBinaryArray array)
+    {
+        List<byte[]?> strings = [];
+        for (var i = 0; i < array.Length; i++)
+        {
+            if (array.IsValid(i))
+                strings.Add(array.GetBytes(i).ToArray());
+            else
+                strings.Add(null);
+        }
+        return strings;
+    }
+
+    public static List<byte[]?> GetBytes(IArrowArray array)
+    {
+        switch (array.Data.DataType.TypeId)
+        {
+            case ArrowTypeId.Binary:
+                return GetBytes((BinaryArray)array);
+            case ArrowTypeId.LargeBinary:
+                return GetBytes((LargeBinaryArray)array);
+            default:
+                throw new NotImplementedException($"GetBytes not implemented for {array.Data.DataType}");
+        }
+    }
+
     public static List<string?> GetStrings(IArrowArray array)
     {
         switch (array.Data.DataType.TypeId)

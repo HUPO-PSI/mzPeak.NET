@@ -5,6 +5,8 @@ using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using System.IO.Compression;
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Formats.Asn1;
 
 using ParquetSharp.IO;
 using System.Text;
@@ -20,6 +22,8 @@ using System.IO.MemoryMappedFiles;
 using DecryptionConfigurations = Dictionary<string, ParquetSharp.FileDecryptionProperties>;
 using Apache.Arrow;
 using Apache.Arrow.Types;
+using Org.BouncyCastle.Crypto.Parameters;
+using Org.BouncyCastle.Crypto.Signers;
 
 #region Index File Implementation
 
@@ -590,7 +594,14 @@ public class FileIndex
 }
 
 
-public class ColumnChunkChecksum
+public class SignatureVerificationException : Exception
+{
+    public SignatureVerificationException(string message) : base(message) { }
+    public SignatureVerificationException(string message, Exception inner) : base(message, inner) { }
+}
+
+
+public class SegmentSignature
 {
     public required string FileName { get; set; }
     public int RowGroup { get; set; }
@@ -598,11 +609,283 @@ public class ColumnChunkChecksum
     public required string Path { get; set; }
     public ulong Offset { get; set; }
     public ulong Length { get; set; }
-    public required string Digest { get; set; }
 
-    public static List<ColumnChunkChecksum> ChecksumParquet(Stream stream, string fileName)
+    /// <summary>
+    /// The SHA-512 digest of the chunk's bytes, potentially signed in Cryptographic Messaging Syntax (CMS) ASN.1 DER
+    /// using the provider's private key.
+    /// </summary>
+    public required byte[] Signature { get; set; }
+
+    /// <summary>
+    /// Whether <see cref="Signature"/> is a CMS SignedData envelope rather than a bare digest.
+    /// This is not part of the Arrow serialization.
+    /// </summary>
+    public bool Signed { get; set; }
+
+    const string OidData = "1.2.840.113549.1.7.1";
+    const string OidSignedData = "1.2.840.113549.1.7.2";
+    const string OidContentTypeAttr = "1.2.840.113549.1.9.3";
+    const string OidMessageDigestAttr = "1.2.840.113549.1.9.4";
+    const string OidSigningTimeAttr = "1.2.840.113549.1.9.5";
+    const string OidSha512 = "2.16.840.1.101.3.4.2.3";
+    const string OidEd25519 = "1.3.101.112";
+
+    static readonly Asn1Tag ContextTag0 = new(TagClass.ContextSpecific, 0, true);
+    static readonly Asn1Tag ContextTag1 = new(TagClass.ContextSpecific, 1, true);
+
+    static void WriteAlgorithmIdentifier(AsnWriter writer, string oid)
     {
-        List<ColumnChunkChecksum> chunks = [];
+        // Parameters absent
+        using (writer.PushSequence())
+            writer.WriteObjectIdentifier(oid);
+    }
+
+    static void WriteAttribute(AsnWriter writer, string oid, Action<AsnWriter> writeValue)
+    {
+        using (writer.PushSequence())
+        {
+            writer.WriteObjectIdentifier(oid);
+            using (writer.PushSetOf())
+                writeValue(writer);
+        }
+    }
+
+    /// <summary>
+    /// Sign the SHA-512 digest in <see cref="Signature"/> with an Ed25519 private key, replacing it with a
+    /// detached CMS SignedData envelope (DER) that embeds <paramref name="certificate"/>.
+    /// </summary>
+    /// <param name="privateKey">The Ed25519 private key to sign with</param>
+    /// <param name="certificate">The certificate holding the matching public key</param>
+    /// <returns>The DER-encoded CMS ContentInfo, which is also stored in <see cref="Signature"/></returns>
+    /// <exception cref="InvalidOperationException">If this segment is already signed</exception>
+    public byte[] SignWith(Ed25519PrivateKeyParameters privateKey, X509Certificate2 certificate)
+    {
+        if (Signed)
+            throw new InvalidOperationException($"Cannot sign {FileName} row group {RowGroup} column {Column}, it is already signed");
+
+        // First, prepare the signed attributes. These and their signature are stored together so we can
+        // verify they're linked with the files and the private key.
+        var attrWriter = new AsnWriter(AsnEncodingRules.DER);
+        using (attrWriter.PushSetOf())
+        {
+            WriteAttribute(attrWriter, OidContentTypeAttr, w => w.WriteObjectIdentifier(OidData));
+            // UTCTime has no fractional seconds, so this is truncated to whole seconds
+            WriteAttribute(attrWriter, OidSigningTimeAttr, w => w.WriteUtcTime(DateTimeOffset.UtcNow));
+            WriteAttribute(attrWriter, OidMessageDigestAttr, w => w.WriteOctetString(Signature));
+        }
+
+        // The signature covers the attributes encoded with the universal SET tag (0x31), but they are
+        // stored as [0] IMPLICIT (0xA0) inside SignerInfo, per RFC 5652 section 5.4
+        var signedAttrs = attrWriter.Encode();
+        var signer = new Ed25519Signer();
+        signer.Init(true, privateKey);
+        signer.BlockUpdate(signedAttrs, 0, signedAttrs.Length);
+        var signature = signer.GenerateSignature();
+
+        var implicitAttrs = (byte[])signedAttrs.Clone();
+        implicitAttrs[0] = 0xA0;
+
+        var writer = new AsnWriter(AsnEncodingRules.DER);
+        // ContentInfo
+        using (writer.PushSequence())
+        {
+            writer.WriteObjectIdentifier(OidSignedData);
+            // [0] EXPLICIT SignedData
+            using (writer.PushSequence(ContextTag0))
+            using (writer.PushSequence())
+            {
+                writer.WriteInteger(1);
+                using (writer.PushSetOf())
+                    WriteAlgorithmIdentifier(writer, OidSha512);
+                // EncapsulatedContentInfo with the content absent, a detached signature
+                using (writer.PushSequence())
+                    writer.WriteObjectIdentifier(OidData);
+                // [0] IMPLICIT certificates
+                using (writer.PushSetOf(ContextTag0))
+                    writer.WriteEncodedValue(certificate.RawData);
+                // SignerInfos
+                using (writer.PushSetOf())
+                using (writer.PushSequence())
+                {
+                    writer.WriteInteger(1);
+                    // IssuerAndSerialNumber
+                    using (writer.PushSequence())
+                    {
+                        writer.WriteEncodedValue(certificate.IssuerName.RawData);
+                        writer.WriteInteger(certificate.SerialNumberBytes.Span);
+                    }
+                    WriteAlgorithmIdentifier(writer, OidSha512);
+                    writer.WriteEncodedValue(implicitAttrs);
+                    WriteAlgorithmIdentifier(writer, OidEd25519);
+                    writer.WriteOctetString(signature);
+                }
+            }
+        }
+
+        Signature = writer.Encode();
+        Signed = true;
+        return Signature;
+    }
+
+    static ReadOnlyMemory<byte> SingleAttribute(List<(string Oid, List<ReadOnlyMemory<byte>> Values)> attrs, string oid)
+    {
+        var matches = attrs.Where(a => a.Oid == oid).ToList();
+        if (matches.Count != 1 || matches[0].Values.Count != 1)
+            throw new SignatureVerificationException($"expected exactly one {oid} attribute value");
+        return matches[0].Values[0];
+    }
+
+    /// <summary>
+    /// Verify the CMS SignedData envelope in <see cref="Signature"/> was produced by the private key
+    /// of its embedded certificate over <paramref name="digest"/>.
+    /// </summary>
+    /// <param name="digest">The SHA-512 digest of the segment's bytes as read from the file</param>
+    /// <returns>
+    /// The signer's certificate and the claimed signing time, if available. These can be used to check
+    /// if the certificate was valid when it was claimed to be used, and/or if it had been revoked.
+    /// </returns>
+    /// <exception cref="InvalidOperationException">If this segment is not signed</exception>
+    /// <exception cref="SignatureVerificationException">If the envelope is malformed or does not verify</exception>
+    public (X509Certificate2 Certificate, List<X509Certificate2>, DateTimeOffset? SigningTime) VerifyAgainst(byte[] digest)
+    {
+        if (!Signed)
+            throw new InvalidOperationException("Cannot verify an unsigned segment");
+        try
+        {
+            return VerifySignature(digest);
+        }
+        catch (Exception e) when (e is AsnContentException || e is CryptographicException)
+        {
+            throw new SignatureVerificationException($"malformed signature: {e.Message}", e);
+        }
+    }
+
+    (X509Certificate2 Certificate, List<X509Certificate2>, DateTimeOffset? SigningTime) VerifySignature(byte[] digest)
+    {
+        var contentInfo = new AsnReader(Signature, AsnEncodingRules.BER).ReadSequence();
+        if (contentInfo.ReadObjectIdentifier() != OidSignedData)
+            throw new SignatureVerificationException("not a SignedData");
+        var signedData = contentInfo.ReadSequence(ContextTag0).ReadSequence();
+
+        // version and digestAlgorithms
+        signedData.ReadInteger();
+        signedData.ReadSetOf();
+
+        var encapContentInfo = signedData.ReadSequence();
+        encapContentInfo.ReadObjectIdentifier();
+        if (encapContentInfo.HasData)
+            throw new SignatureVerificationException("expected a detached signature");
+
+        List<X509Certificate2> certificates = [];
+        if (signedData.PeekTag().HasSameClassAndValue(ContextTag0))
+        {
+            var certificateSet = signedData.ReadSetOf(ContextTag0);
+            while (certificateSet.HasData)
+            {
+                // Only plain certificates, not the other CertificateChoices which are context-tagged
+                var isCertificate = certificateSet.PeekTag().HasSameClassAndValue(Asn1Tag.Sequence);
+                var raw = certificateSet.ReadEncodedValue();
+                if (isCertificate)
+                    certificates.Add(new X509Certificate2(raw.ToArray()));
+            }
+        }
+        if (signedData.PeekTag().HasSameClassAndValue(ContextTag1))
+            signedData.ReadEncodedValue();
+
+        var signerInfos = signedData.ReadSetOf();
+        var signerInfo = signerInfos.ReadSequence();
+        if (signerInfos.HasData)
+            throw new SignatureVerificationException("expected exactly one signer");
+
+        signerInfo.ReadInteger();
+
+        // Locate the signer certificate by issuer + serial
+        if (!signerInfo.PeekTag().HasSameClassAndValue(Asn1Tag.Sequence))
+            throw new SignatureVerificationException("unsupported signer identifier");
+        var sid = signerInfo.ReadSequence();
+        var wantIssuer = sid.ReadEncodedValue();
+        var wantSerial = sid.ReadIntegerBytes();
+
+        // Check algorithms match expectations
+        if (signerInfo.ReadSequence().ReadObjectIdentifier() != OidSha512)
+            throw new SignatureVerificationException("digest algorithm must be SHA-512");
+
+        if (!signerInfo.PeekTag().HasSameClassAndValue(ContextTag0))
+            throw new SignatureVerificationException("signed attributes are required");
+        var rawAttrs = signerInfo.ReadEncodedValue().ToArray();
+
+        var signatureAlgorithm = signerInfo.ReadSequence();
+        if (signatureAlgorithm.ReadObjectIdentifier() != OidEd25519 || signatureAlgorithm.HasData)
+            throw new SignatureVerificationException("signature algorithm must be Ed25519 with absent parameters");
+        var signature = signerInfo.ReadOctetString();
+
+        List<X509Certificate2> certificateIntermediates = [];
+        X509Certificate2? certificate = null;
+        foreach (var c in certificates)
+        {
+            if (c.IssuerName.RawData.AsSpan() == wantIssuer.Span && c.SerialNumberBytes.Span == wantSerial.Span)
+                certificate = c;
+            else
+                certificateIntermediates.Add(c);
+        }
+        if (certificate == null) throw new SignatureVerificationException("message does not contain a certificate to retrieve a public key from");
+
+        var publicKeyBytes = certificate.GetPublicKey();
+        if (certificate.PublicKey.Oid.Value != OidEd25519 || publicKeyBytes.Length != Ed25519PublicKeyParameters.KeySize)
+            throw new SignatureVerificationException("signer key is not Ed25519");
+        var publicKey = new Ed25519PublicKeyParameters(publicKeyBytes, 0);
+
+        // Stored bytes are [0] IMPLICIT (0xA0); the signature covers them as a universal SET (0x31).
+        // Swap only the tag byte, the length and contents are identical, and we must use the original
+        // bytes, not a re-encoding. This is per RFC 5652 section 5.4
+        if (rawAttrs[0] != 0xA0)
+            throw new SignatureVerificationException("unexpected signed attributes tag");
+        var toVerify = (byte[])rawAttrs.Clone();
+        toVerify[0] = 0x31;
+
+        var verifier = new Ed25519Signer();
+        verifier.Init(false, publicKey);
+        verifier.BlockUpdate(toVerify, 0, toVerify.Length);
+        if (!verifier.VerifySignature(signature))
+            throw new SignatureVerificationException("signature does not match signed attributes");
+
+        // Check the attributes now that they are authenticated
+        List<(string Oid, List<ReadOnlyMemory<byte>> Values)> attrs = [];
+        var attrSet = new AsnReader(rawAttrs, AsnEncodingRules.BER).ReadSetOf(ContextTag0);
+        while (attrSet.HasData)
+        {
+            var attr = attrSet.ReadSequence();
+            var oid = attr.ReadObjectIdentifier();
+            var valueSet = attr.ReadSetOf();
+            List<ReadOnlyMemory<byte>> values = [];
+            while (valueSet.HasData)
+                values.Add(valueSet.ReadEncodedValue());
+            attrs.Add((oid, values));
+        }
+
+        var contentType = new AsnReader(SingleAttribute(attrs, OidContentTypeAttr), AsnEncodingRules.BER).ReadObjectIdentifier();
+        if (contentType != OidData)
+            throw new SignatureVerificationException("content-type attribute must be id-data");
+
+        var claimedDigest = new AsnReader(SingleAttribute(attrs, OidMessageDigestAttr), AsnEncodingRules.BER).ReadOctetString();
+        if (!CryptographicOperations.FixedTimeEquals(digest, claimedDigest))
+            throw new SignatureVerificationException("content does not match message-digest");
+
+        DateTimeOffset? signingTime = null;
+        var signingTimeAttr = attrs.FirstOrDefault(a => a.Oid == OidSigningTimeAttr);
+        if (signingTimeAttr.Values != null && signingTimeAttr.Values.Count > 0)
+        {
+            var timeReader = new AsnReader(signingTimeAttr.Values[0], AsnEncodingRules.BER);
+            signingTime = timeReader.PeekTag().HasSameClassAndValue(Asn1Tag.UtcTime)
+                ? timeReader.ReadUtcTime()
+                : timeReader.ReadGeneralizedTime();
+        }
+        return (certificate, certificateIntermediates, signingTime);
+    }
+
+    public static List<SegmentSignature> ChecksumParquet(Stream stream, string fileName)
+    {
+        List<SegmentSignature> chunks = [];
 
         using (var managedStream = new ManagedRandomAccessFile(stream, true))
         {
@@ -622,11 +905,10 @@ public class ColumnChunkChecksum
                             stream.Seek(offset, SeekOrigin.Begin);
                             stream.ReadExactly(buf);
                             var digest = SHA512.HashData(buf);
-                            var checksum = BitConverter.ToString(digest).Replace("-", "").ToLower();
-                            var chunk = new ColumnChunkChecksum
+                            var chunk = new SegmentSignature
                             {
                                 Column = colIndex,
-                                Digest = checksum,
+                                Signature = digest,
                                 FileName = fileName,
                                 Length = (ulong)length,
                                 Offset = (ulong)offset,
@@ -643,27 +925,29 @@ public class ColumnChunkChecksum
         return chunks;
     }
 
-    public static List<ColumnChunkChecksum> FromArrow(RecordBatch batch)
+    public static List<SegmentSignature> FromArrow(RecordBatch batch)
     {
-        List<ColumnChunkChecksum> chunks = [];
+        List<SegmentSignature> chunks = [];
         var fileNames = Compute.Compute.GetStrings(batch.Column("filename"));
         var rowGroups = Compute.Compute.CastInt32(batch.Column("row_group"));
-        var columns = Compute.Compute.CastInt32(batch.Column("columns"));
+        var columns = Compute.Compute.CastInt32(batch.Column("column"));
         var paths = Compute.Compute.GetStrings(batch.Column("path"));
         var offsets = Compute.Compute.CastUInt64(batch.Column("offset"));
         var lengths = Compute.Compute.CastUInt64(batch.Column("length"));
-        var digests = Compute.Compute.GetStrings(batch.Column("digest"));
+        var signatures = Compute.Compute.GetBytes(batch.Column("signature"));
 
         for (var i = 0; i < batch.Length; i++)
         {
-            var chunk = new ColumnChunkChecksum {
+            var chunk = new SegmentSignature {
                 Column = columns.Values[i],
-                Digest = digests[i] ?? "",
+                Signature = signatures[i] ?? [],
                 FileName = fileNames[i] ?? "",
                 Length = lengths.Values[i],
                 Offset = offsets.Values[i],
                 Path = paths[i] ?? "",
-                RowGroup = rowGroups.Values[i]
+                RowGroup = rowGroups.Values[i],
+                // Serialization only happens after signing
+                Signed = true,
             };
             chunks.Add(chunk);
         }
@@ -671,7 +955,7 @@ public class ColumnChunkChecksum
         return chunks;
     }
 
-    public static RecordBatch ToArrow(IReadOnlyList<ColumnChunkChecksum> chunks)
+    public static RecordBatch ToArrow(IReadOnlyList<SegmentSignature> chunks)
     {
         List<Field> columns = [
             new Field("filename", new StringType(), false),
@@ -680,7 +964,7 @@ public class ColumnChunkChecksum
             new Field("path", new StringType(), false),
             new Field("offset", new UInt64Type(), false),
             new Field("length", new UInt64Type(), false),
-            new Field("digest", new StringType(), false),
+            new Field("signature", new BinaryType(), false),
         ];
 
         var fileNameBuilder = new StringArray.Builder();
@@ -689,7 +973,7 @@ public class ColumnChunkChecksum
         var pathBuilder = new StringArray.Builder();
         var offsetBuilder = new UInt64Array.Builder();
         var lengthBuilder = new UInt64Array.Builder();
-        var digestBuilder = new StringArray.Builder();
+        var signatureBuilder = new BinaryArray.Builder();
 
         foreach (var chunk in chunks)
         {
@@ -699,7 +983,7 @@ public class ColumnChunkChecksum
             pathBuilder.Append(chunk.Path);
             offsetBuilder.Append(chunk.Offset);
             lengthBuilder.Append(chunk.Length);
-            digestBuilder.Append(chunk.Digest);
+            signatureBuilder.Append(new ReadOnlySpan<byte>(chunk.Signature));
         }
 
         var schema = new Schema(columns, []);
@@ -712,7 +996,7 @@ public class ColumnChunkChecksum
                 pathBuilder.Build(),
                 offsetBuilder.Build(),
                 lengthBuilder.Build(),
-                digestBuilder.Build()
+                signatureBuilder.Build()
             ],
             chunks.Count
         );
