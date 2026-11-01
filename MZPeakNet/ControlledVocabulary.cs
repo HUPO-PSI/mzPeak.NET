@@ -1158,6 +1158,34 @@ public static class BinaryDataTypeMethods
         }
     }
 
+    public static int Width(this BinaryDataType dataType)
+    {
+        switch (dataType)
+        {
+            case BinaryDataType.Float32:
+                {
+                    return 4;
+                }
+            case BinaryDataType.Float64:
+                {
+                    return 8;
+                }
+            case BinaryDataType.Int32:
+                {
+                    return 4;
+                }
+            case BinaryDataType.Int64:
+                {
+                    return 8;
+                }
+            case BinaryDataType.ASCII:
+                {
+                    return 1;
+                }
+            default: throw new NotImplementedException();
+        }
+    }
+
     public static string Name(this BinaryDataType dataType)
     {
         switch (dataType)

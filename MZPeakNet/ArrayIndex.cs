@@ -719,6 +719,10 @@ public class AuxiliaryArray : IHasParameters
     public BinaryDataType DataType;
     /// <summary>Compression applied to the data.</summary>
     public Compression Compression;
+    /// <summary>
+    /// The number of native values stored in the data array as bytes.
+    /// </summary>
+    public ulong Items;
     /// <summary>Optional unit of measurement.</summary>
     public Unit? Unit;
     /// <summary>Additional parameters describing the array.</summary>
@@ -738,12 +742,13 @@ public class AuxiliaryArray : IHasParameters
     /// <param name="compression">Compression method applied to the data.</param>
     /// <param name="parameters">Optional additional parameters.</param>
     /// <param name="dataProcessingId">The data processing pipeline applied to this array, instead of the default.</param>
-    public AuxiliaryArray(Memory<byte> data, Param name, BinaryDataType dataType, Unit? unit, Compression compression = Compression.NoCompression, List<Param>? parameters = null, string? dataProcessingId = null)
+    public AuxiliaryArray(Memory<byte> data, Param name, BinaryDataType dataType, Unit? unit, Compression compression = Compression.NoCompression, List<Param>? parameters = null, string? dataProcessingId = null, ulong? items = null)
     {
         Data = data;
         Name = name;
         DataType = dataType;
         Unit = unit;
+        Items = items ?? (ulong)data.Length / (ulong)dataType.Width();
         Compression = compression;
         Parameters = parameters ?? new();
         DataProcessesingId = dataProcessingId;
@@ -772,7 +777,7 @@ public class AuxiliaryArray : IHasParameters
         var name = new Param(name: entry.ArrayName, accession: entry.ArrayTypeCURIE, rawValue: null, unit: entry.UnitCURIE);
         var dataType = BinaryDataTypeMethods.FromCURIE[entry.DataTypeCURIE];
         var unit = entry.GetUnit();
-        return new AuxiliaryArray(bytes, name, dataType, unit, Compression.NoCompression);
+        return new AuxiliaryArray(bytes, name, dataType, unit, Compression.NoCompression, items: (ulong)values.Count);
     }
 
     /// <summary>Creates an auxiliary array from an Arrow array.</summary>

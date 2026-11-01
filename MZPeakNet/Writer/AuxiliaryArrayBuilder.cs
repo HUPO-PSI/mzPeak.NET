@@ -12,6 +12,7 @@ public class AuxiliaryArrayBuilder : IArrowBuilder<AuxiliaryArray>
     public ParamBuilder Name;
     public StringArray.Builder DataType;
     public StringArray.Builder Compression;
+    public UInt64Array.Builder Items;
     public StringArray.Builder Unit;
     public ParamListBuilder Parameters;
     public StringArray.Builder DataProcessingRef;
@@ -22,6 +23,7 @@ public class AuxiliaryArrayBuilder : IArrowBuilder<AuxiliaryArray>
         Name = new();
         DataType = new();
         Compression = new();
+        Items = new();
         Unit = new();
         DataProcessingRef = new();
         Parameters = new();
@@ -39,6 +41,7 @@ public class AuxiliaryArrayBuilder : IArrowBuilder<AuxiliaryArray>
         Name.Append(value.Name);
         DataType.Append(value.DataType.CURIE());
         Compression.Append(value.Compression.CURIE());
+        Items.Append(value.Items);
         Unit.Append(value.Unit?.CURIE());
         DataProcessingRef.AppendNull();
         Parameters.Append(value.Parameters);
@@ -50,6 +53,7 @@ public class AuxiliaryArrayBuilder : IArrowBuilder<AuxiliaryArray>
         Name.AppendNull();
         DataType.AppendNull();
         Compression.AppendNull();
+        Items.AppendNull();
         Unit.AppendNull();
         DataProcessingRef.AppendNull();
     }
@@ -61,6 +65,7 @@ public class AuxiliaryArrayBuilder : IArrowBuilder<AuxiliaryArray>
             new Field("name", Name.ArrowType()[0].DataType, false),
             new Field("data_type", new StringType(), false),
             new Field("compression", new StringType(), false),
+            new Field("items", new UInt64Type(), false),
             new Field("unit", new StringType(), true),
             Parameters.ArrowType()[0],
             new Field("data_processing_id", new StringType(), true),
@@ -75,6 +80,7 @@ public class AuxiliaryArrayBuilder : IArrowBuilder<AuxiliaryArray>
             ..Name.Build(),
             DataType.Build(),
             Compression.Build(),
+            Items.Build(),
             Unit.Build(),
             ..Parameters.Build(),
             DataProcessingRef.Build()
@@ -91,6 +97,7 @@ public class AuxiliaryArrayBuilder : IArrowBuilder<AuxiliaryArray>
         Name.Clear();
         DataType.Clear();
         Compression.Clear();
+        Items.Clear();
         Unit.Clear();
         DataProcessingRef.Clear();
 
