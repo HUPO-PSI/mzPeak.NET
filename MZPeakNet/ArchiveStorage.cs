@@ -1790,7 +1790,7 @@ public class HttpStream : Stream
         var resp = Client.Send(msg).EnsureSuccessStatusCode();
         var stream = resp.Content.ReadAsStream();
         var buf = new byte[end - start];
-        stream.Read(buf);
+        stream.ReadExactly(buf);
         return buf;
     }
 
