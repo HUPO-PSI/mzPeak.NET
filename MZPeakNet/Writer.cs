@@ -1491,18 +1491,13 @@ public class MZPeakWriter : IDisposable
         CloseCurrentWriter();
     }
 
+    /// <summary>
+    /// Create a metadata dictionary to add to a Parquet footer
+    /// </summary>
+    /// <returns></returns>
     protected virtual Dictionary<string, string> PrepareRunLevelMetadataDictionary()
     {
         var meta = new Dictionary<string, string>();
-        meta[MZPeakConstants.FILE_DESCRIPTION_KEY] = JsonSerializer.Serialize(FileDescription);
-        meta[MZPeakConstants.INSTRUMENT_CONFIGURATION_LIST_KEY] = JsonSerializer.Serialize(InstrumentConfigurations);
-        meta[MZPeakConstants.DATA_PROCESSING_METHOD_LIST_KEY] = JsonSerializer.Serialize(DataProcessingMethods);
-        meta[MZPeakConstants.SOFTWARE_LIST_KEY] = JsonSerializer.Serialize(Softwares);
-        meta[MZPeakConstants.SAMPLE_LIST_KEY] = JsonSerializer.Serialize(Samples);
-        meta[MZPeakConstants.SCAN_SETTINGS_LIST_KEY] = JsonSerializer.Serialize(ScanSettings);
-        meta[MZPeakConstants.MS_RUN_KEY] = JsonSerializer.Serialize(Run);
-        meta[MZPeakConstants.CV_LIST_KEY] = JsonSerializer.Serialize(ControlledVocabularyList());
-        meta[MZPeakConstants.VERSION_KEY] = MZPeakConstants.MZPEAK_VERSION;
         return meta;
     }
 

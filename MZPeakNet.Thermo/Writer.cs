@@ -872,7 +872,7 @@ public class ConversionContextHelper
         new ProcessingMethod()
         {
             Order = 1,
-            SoftwareReference = "mzpeak_thermo_rawfilereader",
+            SoftwareId = "mzpeak_thermo_rawfilereader",
             Parameters = [
 
             ]

@@ -193,7 +193,7 @@ public record InstrumentConfiguration
     /// <summary>
     /// The identifier for a software that was associated with the data acquisition process.
     /// </summary>
-    [JsonPropertyName("software_reference")]
+    [JsonPropertyName("software_id")]
     public string? SoftwareReference { get; set; }
 
     /// <summary>
@@ -201,6 +201,9 @@ public record InstrumentConfiguration
     /// </summary>
     [JsonPropertyName("parameters")]
     public required List<Param> Parameters { get; set; }
+
+    [JsonPropertyName("scan_settings_id")]
+    public string? ScanSettingsId { get; set; }
 }
 
 /// <summary>
@@ -268,8 +271,8 @@ public record ProcessingMethod
     /// <summary>
     /// The identifier for a software entry that performed this operation.
     /// </summary>
-    [JsonPropertyName("software_reference")]
-    public required string SoftwareReference { get; set; }
+    [JsonPropertyName("software_id")]
+    public required string SoftwareId { get; set; }
 
     /// <summary>
     /// Additional parameters describing this data processing step denoting actions, parameters, and other descriptors.
@@ -306,8 +309,8 @@ public record ScanSettings
     [JsonPropertyName("id")]
     public required string Id { get; set; }
 
-    [JsonPropertyName("source_file_refs")]
-    public required List<string> SourceFileRefs { get; set; }
+    [JsonPropertyName("source_file_ids")]
+    public required List<string> SourceFileIds { get; set; }
 
     [JsonPropertyName("targets")]
     public required List<List<Param>> Targets { get; set; }
